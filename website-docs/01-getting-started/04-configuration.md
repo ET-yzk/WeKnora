@@ -211,6 +211,8 @@ AWS S3 的 `S3_ACCESS_KEY` / `S3_SECRET_KEY` 可以**同时留空**，此时走 
 | `VLM_HTTP_TIMEOUT_SECONDS` | 180 | VLM 单次请求超时 |
 | `BUILTIN_MODELS_CONFIG` | config/builtin_models.yaml | 内置模型声明文件路径（见下文） |
 | `WEKNORA_LLM_STREAM_RAW_DUMP` / `_DIR` | 空 | LLM 流原始转储（排障用） |
+| `WEKNORA_GRAPH_ENTITY_CONCURRENCY` | 4 | 知识图谱实体提取并发数（代理限流时调低） |
+| `WEKNORA_GRAPH_RELATION_CONCURRENCY` | 4 | 知识图谱关系提取并发数（代理限流时调低） |
 
 ### 认证、租户与安全
 

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,11 +36,11 @@ const (
 	// IndirectRelationWeightDecay Decay coefficient for indirect relationship weights
 	IndirectRelationWeightDecay = 0.5
 
-	// MaxConcurrentEntityExtractions Maximum concurrency for entity extraction
-	MaxConcurrentEntityExtractions = 4
+	// defaultMaxConcurrentEntityExtractions 默认并发实体提取数（可由环境变量覆盖）。
+	defaultMaxConcurrentEntityExtractions = 4
 
-	// MaxConcurrentRelationExtractions Maximum concurrency for relationship extraction
-	MaxConcurrentRelationExtractions = 4
+	// defaultMaxConcurrentRelationExtractions 默认并发关系提取数（可由环境变量覆盖）。
+	defaultMaxConcurrentRelationExtractions = 4
 
 	// DefaultRelationBatchSize Default batch size for relationship extraction
 	DefaultRelationBatchSize = 5
@@ -52,6 +54,73 @@ const (
 	// WeightScaleFactor Weight scaling factor to normalize weights to 1-10 range
 	WeightScaleFactor = 9.0
 )
+
+// maxConcurrentEntityExtractions 从环境变量读取实体提取并发数，解析失败或非正值时回退到默认值 4。
+// 环境变量：WEKNORA_GRAPH_ENTITY_CONCURRENCY
+func maxConcurrentEntityExtractions() int {
+	return envInt("WEKNORA_GRAPH_ENTITY_CONCURRENCY", defaultMaxConcurrentEntityExtractions)
+}
+
+// maxConcurrentRelationExtractions 从环境变量读取关系提取并发数，解析失败或非正值时回退到默认值 4。
+// 环境变量：WEKNORA_GRAPH_RELATION_CONCURRENCY
+func maxConcurrentRelationExtractions() int {
+	return envInt("WEKNORA_GRAPH_RELATION_CONCURRENCY", defaultMaxConcurrentRelationExtractions)
+}
+
+// envInt 读取整数型环境变量，解析失败或非正值时回退到 fallback。
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+// isGraphRetryableError 判断 LLM 调用错误是否可重试（504/429 等瞬态错误）。
+func isGraphRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	errStr := strings.ToLower(err.Error())
+	retryableMarkers := []string{"429", "504", "rate limit", "timeout", "timed out"}
+	for _, marker := range retryableMarkers {
+		if strings.Contains(errStr, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// withGraphRetry 对 LLM 调用实施指数退避重试，最多重试 graphMaxRetries 次。
+// 仅对 isGraphRetryableError 判定为可重试的错误进行重试。
+func withGraphRetry(ctx context.Context, log interface{ Infof(string, ...any); Warnf(string, ...any) }, fn func() error) error {
+	const (
+		graphMaxRetries  = 3
+		graphBaseBackoff = 2 * time.Second
+	)
+	var err error
+	for attempt := 0; attempt <= graphMaxRetries; attempt++ {
+		err = fn()
+		if err == nil {
+			return nil
+		}
+		if !isGraphRetryableError(err) || attempt == graphMaxRetries {
+			return err
+		}
+		backoff := graphBaseBackoff * time.Duration(1<<attempt) // 2s, 4s, 8s
+		log.Warnf("[GraphRetry] attempt %d/%d failed, retrying in %v: %v", attempt+1, graphMaxRetries, backoff, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
+	}
+	return err
+}
 
 // ChunkRelation represents a relationship between two Chunks
 type ChunkRelation struct {
@@ -75,7 +144,8 @@ type graphBuilder struct {
 
 // NewGraphBuilder creates a new graph builder
 func NewGraphBuilder(config *config.Config, chatModel chat.Chat) types.GraphBuilder {
-	logger.Info(context.Background(), "Creating new graph builder")
+	logger.Infof(context.Background(), "Creating new graph builder, entity_concurrency=%d, relation_concurrency=%d",
+		maxConcurrentEntityExtractions(), maxConcurrentRelationExtractions())
 	return &graphBuilder{
 		config:           config,
 		chatModel:        chatModel,
@@ -361,7 +431,7 @@ func (b *graphBuilder) BuildGraph(ctx context.Context, chunks []*types.Chunk) er
 	// Concurrently extract entities from each document chunk
 	chunkEntities := make([][]*types.Entity, len(chunks))
 	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(MaxConcurrentEntityExtractions) // Limit concurrency
+	g.SetLimit(maxConcurrentEntityExtractions()) // Limit concurrency
 
 	for i, chunk := range chunks {
 		i, chunk := i, chunk // Create local variables to avoid closure issues
@@ -435,7 +505,7 @@ func (b *graphBuilder) BuildGraph(ctx context.Context, chunks []*types.Chunk) er
 
 	// extract relationships concurrently
 	relG, relGctx := errgroup.WithContext(ctx)
-	relG.SetLimit(MaxConcurrentRelationExtractions) // use dedicated relationship extraction concurrency limit
+	relG.SetLimit(maxConcurrentRelationExtractions()) // use dedicated relationship extraction concurrency limit
 
 	for _, batch := range relationBatches {
 		relG.Go(func() error {
