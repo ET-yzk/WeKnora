@@ -635,3 +635,16 @@ export function batchReparseKnowledge(kbId: string, ids: string[], processConfig
     process_config: processConfig,
   });
 }
+
+export interface BatchCancelParseResult {
+  cancelled: string[];
+  skipped: string[];
+  failed: string[];
+}
+
+export function batchCancelKnowledgeParse(kbId: string, ids: string[]) {
+  return post(`/api/v1/knowledge/batch-cancel-parse`, {
+    kb_id: kbId,
+    ids,
+  });
+}

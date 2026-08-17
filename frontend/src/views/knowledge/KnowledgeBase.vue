@@ -33,6 +33,7 @@ import {
   cancelKnowledgeParse,
   batchDeleteKnowledge,
   batchReparseKnowledge,
+  batchCancelKnowledgeParse,
   getKnowledgeSpans,
   getKnowledgeDetails,
   listKnowledgeFolders,
@@ -438,6 +439,7 @@ const selectedIds = ref<Set<string>>(new Set());
 let lastSelectedIndex = -1;
 const batchDeleting = ref(false);
 const batchReparsing = ref(false);
+const batchCancelParsing = ref(false);
 const batchTagging = ref(false);
 const batchTagDialogVisible = ref(false);
 const batchTagPreSelectedIds = computed(() => {
@@ -526,6 +528,53 @@ const confirmBatchReparse = async () => {
     MessagePlugin.error(e?.message || t('knowledgeBase.batchReparseFailed'));
   } finally {
     batchReparsing.value = false;
+  }
+};
+
+const applyOptimisticBatchCancel = (ids: string[]) => {
+  const idSet = new Set(ids);
+  for (const card of cardList.value) {
+    if (!idSet.has(card.id)) continue;
+    card.parse_status = 'cancelled';
+    delete traceAvailableById[card.id];
+  }
+};
+
+const confirmBatchStopParse = async () => {
+  if (batchCancelParsing.value || batchDeleting.value || batchReparsing.value || selectedIds.value.size === 0) return;
+  const allIds = Array.from(selectedIds.value);
+  const ids = allIds.filter((id) => {
+    const item = cardList.value.find((c) => c.id === id);
+    return item && isParseInFlight(item.parse_status);
+  });
+  if (ids.length === 0) {
+    MessagePlugin.info(t('knowledgeBase.batchStopParseNoInFlight'));
+    return;
+  }
+  batchCancelParsing.value = true;
+  try {
+    const res: any = await batchCancelKnowledgeParse(kbId.value, ids);
+    if (res?.success) {
+      const cancelled: string[] = res?.data?.cancelled || [];
+      const skipped: string[] = res?.data?.skipped || [];
+      if (cancelled.length > 0) {
+        applyOptimisticBatchCancel(cancelled);
+      }
+      if (skipped.length > 0) {
+        MessagePlugin.warning(t('knowledgeBase.batchStopParseSkipped', { count: skipped.length }));
+      }
+      MessagePlugin.success(t('knowledgeBase.batchStopParseSuccess', { count: cancelled.length }));
+      clearSelection();
+      batchMode.value = false;
+      scheduleWikiStatusProbes();
+      void loadKnowledgeFiles(kbId.value);
+    } else {
+      MessagePlugin.error(res?.message || t('knowledgeBase.batchStopParseFailed'));
+    }
+  } catch (e: any) {
+    MessagePlugin.error(e?.message || t('knowledgeBase.batchStopParseFailed'));
+  } finally {
+    batchCancelParsing.value = false;
   }
 };
 
@@ -2657,9 +2706,10 @@ async function createNewSession(value: string): Promise<void> {
               </div>
               <div class="doc-batch-bar-anchor" v-show="batchMode || selectedIds.size > 0">
                 <DocumentBatchBar :count="selectedIds.size" :delete-loading="batchDeleting"
-                  :reparse-loading="batchReparsing" :tag-loading="batchTagging" :visible="batchMode || selectedIds.size > 0"
+                  :reparse-loading="batchReparsing" :stop-parse-loading="batchCancelParsing" :tag-loading="batchTagging" :visible="batchMode || selectedIds.size > 0"
                   :show-move-to-folder="canEdit" :folder-options="folderOptions"
                   @cancel="handleBatchCancel" @delete="confirmBatchDelete" @reparse="confirmBatchReparse"
+                  @stop-parse="confirmBatchStopParse"
                   @batch-tag="handleBatchTag"
                   @move-to-folder="(path: string) => moveKnowledgeIntoFolder(Array.from(selectedIds), path)" />
               </div>

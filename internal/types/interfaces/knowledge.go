@@ -135,6 +135,12 @@ type KnowledgeService interface {
 	// is already cancelled. Returns an error when the knowledge is in a
 	// terminal state (completed / failed) or being deleted.
 	CancelKnowledgeParse(ctx context.Context, knowledgeID string) (*types.Knowledge, error)
+	// BatchCancelKnowledgeParse cancels parsing for every knowledge ID in
+	// ids. Rows in a terminal state (completed / failed / deleting) are
+	// reported in the result's Skipped list instead of failing the batch.
+	// Each individual cancel follows CancelKnowledgeParse semantics
+	// (idempotent, preserves written chunks, dequeues queued tasks).
+	BatchCancelKnowledgeParse(ctx context.Context, ids []string) (*types.KnowledgeBatchCancelResult, error)
 	// CloneKnowledgeBase clones knowledge to another knowledge base.
 	CloneKnowledgeBase(ctx context.Context, srcID, dstID string) error
 	// UpdateImageInfo updates image information for a knowledge chunk.

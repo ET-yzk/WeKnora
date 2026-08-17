@@ -69,6 +69,16 @@ const (
 	ParseStatusCancelled = "cancelled"
 )
 
+// KnowledgeBatchCancelResult summarizes a batch cancel-parse operation.
+// Cancelled lists the rows whose parse was actually stopped; Skipped lists
+// rows in a terminal/non-cancellable state (completed / failed / deleting);
+// Failed lists rows that hit an unexpected error during cancellation.
+type KnowledgeBatchCancelResult struct {
+	Cancelled []string `json:"cancelled"`
+	Skipped   []string `json:"skipped"`
+	Failed    []string `json:"failed"`
+}
+
 // Summary status constants for async summary generation
 const (
 	// SummaryStatusNone indicates no summary task is needed

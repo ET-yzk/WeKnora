@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -2784,6 +2785,39 @@ func (s *knowledgeService) CancelKnowledgeParse(
 		"knowledge", existing.ID, types.AuditOutcomeCanceled,
 		map[string]any{"title": existing.Title, "type": existing.Type})
 	return existing, nil
+}
+
+// BatchCancelKnowledgeParse cancels parsing for multiple knowledge entries.
+// Unlike the single-doc path, a terminal row (completed / failed / deleting)
+// does not fail the batch — it is reported in the result's Skipped list so the
+// caller can surface "N 个已完成/失败，未停止" instead of failing everything.
+// Each individual cancel follows CancelKnowledgeParse semantics (idempotent,
+// preserves written chunks, dequeues queued tasks, closes the attempt span).
+func (s *knowledgeService) BatchCancelKnowledgeParse(
+	ctx context.Context, ids []string,
+) (*types.KnowledgeBatchCancelResult, error) {
+	result := &types.KnowledgeBatchCancelResult{
+		Cancelled: make([]string, 0, len(ids)),
+		Skipped:   make([]string, 0),
+		Failed:    make([]string, 0),
+	}
+	for _, id := range ids {
+		_, err := s.CancelKnowledgeParse(ctx, id)
+		switch {
+		case err == nil:
+			result.Cancelled = append(result.Cancelled, id)
+		default:
+			if appErr, ok := werrors.IsAppError(err); ok && appErr.HTTPCode == http.StatusBadRequest {
+				// completed / failed / deleting — not cancellable.
+				result.Skipped = append(result.Skipped, id)
+			} else {
+				result.Failed = append(result.Failed, id)
+			}
+		}
+	}
+	logger.Infof(ctx, "Batch cancel-parse finished: %d cancelled, %d skipped, %d failed",
+		len(result.Cancelled), len(result.Skipped), len(result.Failed))
+	return result, nil
 }
 
 // dequeueKnowledgeTasks asks the task inspector to remove any queued
