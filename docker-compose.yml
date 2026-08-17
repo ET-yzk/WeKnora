@@ -39,6 +39,8 @@ services:
     volumes:
       - data-files:/data/files
       - docreader-tmp:/tmp/docreader:ro
+      # App 日志落盘（LOG_PATH=/data/logs/weknora.log，LLM 调试日志在 logs/llm_debug/）
+      - ./logs:/data/logs
       - ./config/config.yaml:/app/config/config.yaml
       # Optional: mount custom skills directory (allows adding skills without rebuilding image)
       - ./skills/preloaded:/app/skills/preloaded
