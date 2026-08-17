@@ -159,6 +159,15 @@ type Extractor struct {
 	chatOpt  *chat.ChatOptions
 }
 
+// graphExtractionMaxTokens is the completion-token budget for every
+// entity/graph extraction call. Reasoning models (e.g. deepseek-v4-flash)
+// spend part of this budget on chain-of-thought even when thinking is
+// requested off; a budget of 4096 used to be eaten entirely by reasoning,
+// leaving an empty content that then failed JSON parsing (GRAPH_EXTRACT_FAILED).
+// 32768 mirrors wikiLLMMaxTokens (see wiki_ingest.go), the established
+// ceiling from the #2604 truncation fix.
+const graphExtractionMaxTokens = 32768
+
 // NewExtractor creates a new extractor
 func NewExtractor(
 	chatModel chat.Chat,
@@ -171,7 +180,7 @@ func NewExtractor(
 		template: template,
 		chatOpt: &chat.ChatOptions{
 			Temperature: 0.3,
-			MaxTokens:   4096,
+			MaxTokens:   graphExtractionMaxTokens,
 			Thinking:    &think,
 		},
 	}
@@ -189,6 +198,15 @@ func (e *Extractor) Extract(ctx context.Context, content string) (*types.GraphDa
 	if err != nil {
 		logger.Errorf(ctx, "failed to chat: %v", err)
 		return nil, err
+	}
+
+	// A reasoning model may burn the whole completion budget on chain-of-thought
+	// and end up with an empty content (see graphExtractionMaxTokens). Treat that
+	// as "no entities extracted from this chunk" rather than a hard failure, so
+	// downstream retries don't waste the same budget again.
+	if strings.TrimSpace(chatResponse.Content) == "" {
+		logger.Warnf(ctx, "extractor received empty LLM content, treating as empty extraction")
+		return &types.GraphData{}, nil
 	}
 
 	graph, err := e.formater.ParseGraph(ctx, chatResponse.Content)

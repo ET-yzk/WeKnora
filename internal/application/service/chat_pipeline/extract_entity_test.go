@@ -4,6 +4,9 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	"github.com/Tencent/WeKnora/internal/models/chat"
+	"github.com/Tencent/WeKnora/internal/types"
 )
 
 // TestFormater_ParseGraph_FenceVariants exercises the JSON parsing path used
@@ -257,5 +260,59 @@ func TestIsLikelyLanguageTag(t *testing.T) {
 				t.Errorf("isLikelyLanguageTag(%q) = %v, want %v", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// captureChatModel records the ChatOptions of the last non-stream call and
+// returns a canned response.
+type captureChatModel struct {
+	response string
+	options  *chat.ChatOptions
+}
+
+func (m *captureChatModel) Chat(
+	_ context.Context, _ []chat.Message, opts *chat.ChatOptions,
+) (*types.ChatResponse, error) {
+	m.options = opts
+	return &types.ChatResponse{Content: m.response}, nil
+}
+
+func (m *captureChatModel) ChatStream(
+	context.Context, []chat.Message, *chat.ChatOptions,
+) (<-chan types.StreamResponse, error) {
+	return nil, nil
+}
+
+func (m *captureChatModel) GetModelName() string { return "mock" }
+func (m *captureChatModel) GetModelID() string   { return "mock" }
+
+// TestExtractor_SetsLargeMaxTokens guards the root-cause fix for
+// GRAPH_EXTRACT_FAILED: graph extraction is served by reasoning models
+// (e.g. deepseek-v4-flash) whose chain-of-thought used to consume the entire
+// 4096-token budget, leaving an empty content that failed JSON parsing.
+// Mirrors TestGenerateWithTemplateSetsMaxTokens (the #2604 wiki regression).
+func TestExtractor_SetsLargeMaxTokens(t *testing.T) {
+	model := &captureChatModel{response: "[]"}
+	extractor := NewExtractor(model, &types.PromptTemplateStructured{Description: "extract"})
+	if extractor.chatOpt.MaxTokens != graphExtractionMaxTokens {
+		t.Fatalf("MaxTokens = %d, want %d", extractor.chatOpt.MaxTokens, graphExtractionMaxTokens)
+	}
+	if extractor.chatOpt.Thinking == nil || *extractor.chatOpt.Thinking {
+		t.Fatalf("Thinking should be non-nil false, got %#v", extractor.chatOpt.Thinking)
+	}
+}
+
+// TestExtractor_EmptyContent_TreatedAsEmptyGraph verifies the stopgap: an
+// empty LLM response (reasoning consumed the whole budget) must yield an empty
+// graph rather than a hard error that retries the same doomed call.
+func TestExtractor_EmptyContent_TreatedAsEmptyGraph(t *testing.T) {
+	model := &captureChatModel{response: ""}
+	extractor := NewExtractor(model, &types.PromptTemplateStructured{Description: "extract"})
+	graph, err := extractor.Extract(context.Background(), "some content")
+	if err != nil {
+		t.Fatalf("Extract() error = %v, want nil for empty LLM content", err)
+	}
+	if len(graph.Node) != 0 || len(graph.Relation) != 0 {
+		t.Fatalf("Extract() = %d nodes, %d rels; want empty graph", len(graph.Node), len(graph.Relation))
 	}
 }

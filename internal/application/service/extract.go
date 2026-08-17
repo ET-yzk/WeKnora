@@ -356,6 +356,15 @@ func (s *ChunkExtractService) Handle(ctx context.Context, t *asynq.Task) error {
 		handleErr = err
 		return err
 	}
+	// Compromise (stopgap): an empty extraction (reasoning truncated the LLM
+	// output, or the model genuinely found no entities) is not a chunk failure.
+	// Record it on the span so the trace keeps visibility, then finish normally
+	// instead of exhausting asynq retries on a call that would fail identically.
+	if len(graph.Node) == 0 && len(graph.Relation) == 0 {
+		logger.Warnf(ctx, "graph extract: empty graph for chunk %s, skipping", p.ChunkID)
+		graphOut["skipped"] = "empty_graph"
+		return nil
+	}
 
 	chunk, err = s.chunkRepo.GetChunkByID(ctx, p.TenantID, p.ChunkID)
 	if err != nil {
