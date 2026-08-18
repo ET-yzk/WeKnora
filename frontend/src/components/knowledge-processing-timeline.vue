@@ -12,6 +12,7 @@ import {
 } from '@/utils/knowledgeTrace'
 import { resolveTimelineHeaderStatus } from '@/utils/knowledgeProcessingStatus'
 import type { KnowledgeProcessOverrides } from '@/types/knowledgeProcess'
+import { useChatResourcesStore } from '@/stores/chatResources'
 
 type SpanNode = KnowledgeTraceNode
 
@@ -551,6 +552,9 @@ async function fetchProcessOverrides() {
 onMounted(() => {
   fetchSpans()
   fetchProcessOverrides()
+  // Best-effort: load the model registry so the Overview tab can show the
+  // readable model name instead of the raw model id. No-op if already loaded.
+  void chatResources.ensureModels()
   // One permanent interval for the entire component lifetime. The
   // tick decides whether to actually fetch — no clearing, no
   // re-arming, no watchers wired into it. If this interval ever
@@ -1310,6 +1314,64 @@ function identityFields(row: FlatRow): IdentityField[] {
   return out
 }
 
+// Model-related fields surfaced in the Overview tab. The pipeline records the
+// model actually used per span — summary/question write model_id to output,
+// graph-extract and embedding write model_id to input, multimodal writes
+// vlm_model_id to output. Output wins over input (the call already happened);
+// metadata is consulted last.
+interface ModelField {
+  key: string
+  label: string
+  value: string
+  raw?: string
+}
+
+const chatResources = useChatResourcesStore()
+
+// Resolve a configured model id to its human-readable name. Prefers
+// display_name, then name; falls back to the raw id when the model is not
+// in the registry (deleted model / legacy inline config / provider alias).
+function modelDisplayName(modelId: string): string {
+  const model = chatResources.allModels.find((m) => m.id === modelId)
+  return model?.display_name || model?.name || modelId
+}
+
+function modelLabel(key: string): string {
+  switch (key) {
+    case 'model_id':
+      return t('knowledgeStages.detail.modelId')
+    case 'vlm_model_id':
+      return t('knowledgeStages.detail.vlmModelId')
+    case 'model_name':
+      return t('knowledgeStages.detail.modelName')
+    case 'model':
+      return t('knowledgeStages.detail.model')
+    default:
+      return key
+  }
+}
+
+const modelInfo = computed<ModelField[]>(() => {
+  const node = selectedRow.value?.node as any
+  if (!node) return []
+  const seen = new Set<string>()
+  const out: ModelField[] = []
+  for (const src of [node.output, node.input, node.metadata]) {
+    if (!src || typeof src !== 'object') continue
+    for (const [k, v] of Object.entries(src)) {
+      const key = String(k)
+      const lowered = key.toLowerCase()
+      if (!lowered.includes('model') && !lowered.includes('vlm')) continue
+      if (typeof v !== 'string' && typeof v !== 'number') continue
+      const value = String(v)
+      if (!value || seen.has(key)) continue
+      seen.add(key)
+      out.push({ key, label: modelLabel(key), value: modelDisplayName(value), raw: value })
+    }
+  }
+  return out
+})
+
 // Quick stage-by-stage breakdown shown inside root's overview.
 interface StageRowSummary {
   name: string
@@ -1717,6 +1779,19 @@ const processConfigLines = computed<string[]>(() => {
                           :title="t('knowledgeStages.copy')" @click.stop="copyValue(entry.value)">
                           <t-icon name="copy" size="14px" />
                         </button>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Model -->
+                <div v-if="modelInfo.length" class="kp-section">
+                  <div class="kp-section-title">{{ t('knowledgeStages.detail.modelInfo') }}</div>
+                  <div class="kp-kv">
+                    <div v-for="entry in modelInfo" :key="entry.key" class="kp-kv-row">
+                      <span class="kp-kv-key">{{ entry.label }}</span>
+                      <span class="kp-kv-val kp-mono" :title="entry.raw && entry.raw !== entry.value ? entry.raw : undefined">
+                        {{ entry.value }}
                       </span>
                     </div>
                   </div>
