@@ -30,6 +30,7 @@ import {
   uploadKnowledgeFile,
   createKnowledgeFromURL,
   reparseKnowledge,
+  resumeKnowledgeParse,
   cancelKnowledgeParse,
   batchDeleteKnowledge,
   batchReparseKnowledge,
@@ -2198,6 +2199,18 @@ const confirmCancelParseKnowledge = async (item: KnowledgeCard) => {
   }
 };
 
+const confirmResumeKnowledgeParse = async (index: number, item: KnowledgeCard) => {
+  if (!item?.id) return;
+  closeCardMoreMenu(index);
+  try {
+    await resumeKnowledgeParse(item.id);
+    MessagePlugin.success(t('knowledgeBase.resumeParseSubmitted'));
+    loadKnowledgeFiles(kbId.value);
+  } catch (error: any) {
+    MessagePlugin.error(error?.message || t('knowledgeBase.resumeParseFailed'));
+  }
+};
+
 const downloadKnowledge = async (item: KnowledgeCard) => {
   if (!item?.id) return;
   try {
@@ -2221,7 +2234,7 @@ const downloadKnowledge = async (item: KnowledgeCard) => {
 
 // Bridge card-view actions back to existing per-card handlers.
 const handleCardAction = (
-  action: 'download' | 'edit' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage',
+  action: 'download' | 'edit' | 'reparse' | 'resume-parse' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage',
   item: KnowledgeCard,
 ) => {
   const idx = (cardList.value || []).findIndex((i: KnowledgeCard) => i.id === item.id);
@@ -2231,6 +2244,7 @@ const handleCardAction = (
     if (isParseInFlight(item.parse_status)) return onReparseMenuClick(idx, item);
     return confirmRebuildKnowledge(idx, item);
   }
+  if (action === 'resume-parse') return confirmResumeKnowledgeParse(idx, item);
   if (action === 'cancel-parse') return confirmCancelParseKnowledge(item);
   if (action === 'move') return handleMoveKnowledge(item);
   if (action === 'delete') return confirmDeleteKnowledge(idx, item);
@@ -2240,13 +2254,14 @@ const handleCardAction = (
 
 // Bridge list-view actions back to existing per-card handlers.
 const handleListAction = (
-  action: 'download' | 'edit' | 'reparse' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage',
+  action: 'download' | 'edit' | 'reparse' | 'resume-parse' | 'cancel-parse' | 'move' | 'move-folder' | 'delete' | 'view-trace' | 'batch-manage',
   item: KnowledgeCard,
 ) => {
   const idx = (cardList.value || []).findIndex((i: KnowledgeCard) => i.id === item.id);
   if (action === 'download') return downloadKnowledge(item);
   if (action === 'edit') return handleManualEdit(idx, item);
   if (action === 'reparse') return confirmRebuildKnowledge(idx, item);
+  if (action === 'resume-parse') return confirmResumeKnowledgeParse(idx, item);
   if (action === 'cancel-parse') return confirmCancelParseKnowledge(item);
   if (action === 'move') return handleMoveKnowledge(item);
   if (action === 'delete') return confirmDeleteKnowledge(idx, item);

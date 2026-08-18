@@ -2386,6 +2386,22 @@ func (s *knowledgeService) ReparseKnowledge(
 	knowledgeID string,
 	processOverrides *types.KnowledgeProcessOverrides,
 ) (*types.Knowledge, error) {
+	return s.reparseKnowledge(ctx, knowledgeID, processOverrides, false, types.AuditActionKnowledgeReparseStarted)
+}
+
+// reparseKnowledge is the shared implementation behind ReparseKnowledge and the
+// resume-parse path. When skipDestructiveCleanup is true, the existing chunks /
+// vectors / graph are left untouched at submission time (the pipeline still
+// overwrites them idempotently once it runs), storage usage is not refunded and
+// re-charged, and extracted images are preserved. ResumeKnowledgeParse uses
+// this for a row whose parse stage never completed.
+func (s *knowledgeService) reparseKnowledge(
+	ctx context.Context,
+	knowledgeID string,
+	processOverrides *types.KnowledgeProcessOverrides,
+	skipDestructiveCleanup bool,
+	auditAction types.AuditAction,
+) (*types.Knowledge, error) {
 	logger.Info(ctx, "Start re-parsing knowledge")
 
 	tenantID := ctx.Value(types.TenantIDContextKey).(uint64)
@@ -2446,12 +2462,15 @@ func (s *knowledgeService) ReparseKnowledge(
 		s.prepareWikiForReparse(ctx, existing)
 	}
 	recordReparseStarted := func() {
-		recordKBActivity(ctx, s.audit, tenantID, existing.KnowledgeBaseID, types.AuditActionKnowledgeReparseStarted,
+		recordKBActivity(ctx, s.audit, tenantID, existing.KnowledgeBaseID, auditAction,
 			"knowledge", existing.ID, types.AuditOutcomeAccepted,
 			map[string]any{"title": existing.Title, "type": existing.Type, "attempt": reparseAttempt})
 	}
 
-	// For manual knowledge, use async manual processing (cleanup + re-indexing in worker)
+	// For manual knowledge, use async manual processing (cleanup + re-indexing in worker).
+	// Note: skipDestructiveCleanup does not apply here — manual content is
+	// regenerated wholesale from metadata on every run, so a resume behaves
+	// exactly like a reparse for this type.
 	if existing.IsManual() {
 		meta, metaErr := existing.ManualMetadata()
 		if metaErr != nil || meta == nil {
@@ -2482,11 +2501,15 @@ func (s *knowledgeService) ReparseKnowledge(
 
 	// For non-manual knowledge, cleanup synchronously then enqueue document processing
 	logger.Infof(ctx, "Cleaning up existing resources for knowledge: %s", knowledgeID)
-	if err := s.cleanupKnowledgeResources(ctx, existing); err != nil {
-		logger.ErrorWithFields(ctx, err, map[string]interface{}{
-			"knowledge_id": knowledgeID,
-		})
-		return nil, err
+	if !skipDestructiveCleanup {
+		if err := s.cleanupKnowledgeResources(ctx, existing); err != nil {
+			logger.ErrorWithFields(ctx, err, map[string]interface{}{
+				"knowledge_id": knowledgeID,
+			})
+			return nil, err
+		}
+	} else {
+		logger.Infof(ctx, "Resume path: skipping destructive cleanup for knowledge: %s", knowledgeID)
 	}
 
 	// Step 2: Update knowledge status and metadata
@@ -2668,6 +2691,215 @@ func (s *knowledgeService) ReparseKnowledge(
 			secutils.SanitizeForLog(knowledgeID), err)
 	}
 	return existing, werrors.NewBadRequestError("Knowledge has no parseable content")
+}
+
+// ResumeKnowledgeParse continues building a knowledge entry that previously
+// failed or was cancelled by the user, without destroying already-written data
+// the way ReparseKnowledge does.
+//
+// The resumption point depends on how far the previous attempt got:
+//   - Parse stage never completed (ProcessedAt is nil): re-enqueue the full
+//     document pipeline, but skip the destructive resource cleanup so storage
+//     accounting and extracted images survive — the pipeline itself overwrites
+//     chunks / vectors / graph idempotently once it runs.
+//   - Parse stage completed (ProcessedAt set): the failure / cancel happened
+//     during enrichment (summary / questions / knowledge graph / wiki). Chunks
+//     and vectors are already indexed, so re-run only the post-process fan-out
+//     instead of re-chunking and re-embedding the whole document.
+//
+// Guards: only ParseStatusFailed / ParseStatusCancelled are resumable. A row in
+// pending / processing / finalizing is already running; completed needs no
+// resume; deleting must not be touched.
+func (s *knowledgeService) ResumeKnowledgeParse(
+	ctx context.Context, knowledgeID string,
+) (*types.Knowledge, error) {
+	logger.Info(ctx, "Start resuming knowledge parse")
+
+	tenantID := ctx.Value(types.TenantIDContextKey).(uint64)
+	existing, err := s.repo.GetKnowledgeByID(ctx, tenantID, knowledgeID)
+	if err != nil {
+		logger.Errorf(ctx, "ResumeKnowledgeParse: failed to load knowledge: %v", err)
+		return nil, err
+	}
+	if existing == nil {
+		return nil, werrors.NewNotFoundError("knowledge not found")
+	}
+
+	switch existing.ParseStatus {
+	case types.ParseStatusPending, types.ParseStatusProcessing, types.ParseStatusFinalizing:
+		return nil, werrors.NewBadRequestError("知识正在解析中，无需恢复")
+	case types.ParseStatusCompleted:
+		return nil, werrors.NewBadRequestError("知识已完成构建，无需恢复")
+	case types.ParseStatusDeleting:
+		return nil, werrors.NewBadRequestError("知识正在删除中，无法恢复构建")
+	case types.ParseStatusFailed, types.ParseStatusCancelled:
+		// resumable
+	default:
+		// Unknown status — let it through but log. Should never happen
+		// outside test fixtures or hand-edited rows.
+		logger.Warnf(ctx, "ResumeKnowledgeParse: unexpected status %q for %s, proceeding",
+			existing.ParseStatus, knowledgeID)
+	}
+
+	// Parse stage never finished — re-run the full pipeline without destroying
+	// partial data first.
+	if existing.ProcessedAt == nil {
+		return s.reparseKnowledge(ctx, knowledgeID, nil, true, types.AuditActionKnowledgeParseResumed)
+	}
+
+	// Parse stage finished, enrichment did not complete. Re-run only the
+	// post-process fan-out on top of the already-indexed chunks.
+	return s.resumeEnrichment(ctx, existing)
+}
+
+// resumeEnrichment re-runs the post-process fan-out (summary / questions /
+// knowledge graph / wiki) for a knowledge whose chunks and vectors are already
+// indexed but whose enrichment did not complete. Enrichment artifacts from the
+// previous attempt (summary chunks, generated-question vectors, graph) are
+// cleared first so the re-run does not leave duplicates or orphans behind. The
+// row is flipped back to processing so KnowledgePostProcess's entry guard
+// accepts it, then the post-process task recomputes the subtask counter from
+// the existing chunks and fans out only what the KB configuration requests.
+func (s *knowledgeService) resumeEnrichment(
+	ctx context.Context, existing *types.Knowledge,
+) (*types.Knowledge, error) {
+	tenantID := ctx.Value(types.TenantIDContextKey).(uint64)
+
+	// CreateRetrieveEngineForKB needs TenantInfo on ctx when the KB is not
+	// bound to a specific vector store; the HTTP handler path only injects
+	// TenantID, so load it here like the async workers do.
+	tenantInfo, err := s.tenantRepo.GetTenantByID(ctx, tenantID)
+	if err != nil {
+		logger.Errorf(ctx, "ResumeKnowledgeParse: failed to get tenant: %v", err)
+		return nil, err
+	}
+	ctx = context.WithValue(ctx, types.TenantInfoContextKey, tenantInfo)
+
+	kb, err := s.kbService.GetKnowledgeBaseByID(ctx, existing.KnowledgeBaseID)
+	if err != nil {
+		logger.Errorf(ctx, "ResumeKnowledgeParse: failed to get knowledge base: %v", err)
+		return nil, err
+	}
+
+	// Clear the previous attempt's enrichment output before regenerating it.
+	s.cleanupEnrichmentArtifacts(ctx, existing, kb)
+
+	// Fresh attempt for span tracking so the trace tree reflects the resumed
+	// run instead of reusing the failed attempt's spans.
+	attempt := 0
+	if root, n, err := s.tracker().OpenAttempt(ctx, existing.ID, ""); err == nil && root != nil {
+		attempt = n
+	} else if err != nil {
+		logger.Warnf(ctx, "[Resume] OpenAttempt failed for %s: %v (will fall back in worker)", existing.ID, err)
+	}
+
+	now := time.Now()
+	existing.ParseStatus = types.ParseStatusProcessing
+	existing.SummaryStatus = types.SummaryStatusNone
+	existing.ErrorMessage = ""
+	existing.UpdatedAt = now
+	if err := s.repo.UpdateKnowledge(ctx, existing); err != nil {
+		logger.Errorf(ctx, "ResumeKnowledgeParse: failed to flip knowledge to processing: %v", err)
+		return nil, err
+	}
+	if err := s.repo.UpdateKnowledgeColumn(ctx, existing.ID, "pending_subtasks_count", 0); err != nil {
+		logger.Errorf(ctx, "ResumeKnowledgeParse: failed to reset pending_subtasks_count: %v", err)
+		return nil, err
+	}
+
+	lang := types.LanguageFromContextOrDefault(ctx)
+	payload := types.KnowledgePostProcessPayload{
+		TenantID:        tenantID,
+		KnowledgeID:     existing.ID,
+		KnowledgeBaseID: existing.KnowledgeBaseID,
+		Language:        lang,
+		Attempt:         attempt,
+	}
+	langfuse.InjectTracing(ctx, &payload)
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		logger.Errorf(ctx, "ResumeKnowledgeParse: failed to marshal post process payload: %v", err)
+		s.markKnowledgeEnqueueFailed(ctx, existing)
+		return existing, werrors.NewInternalServerError("Failed to submit processing task")
+	}
+	task := asynq.NewTask(types.TypeKnowledgePostProcess, payloadBytes, knowledgePostProcessTaskOptions()...)
+	info, err := s.task.Enqueue(task)
+	if err != nil {
+		logger.Errorf(ctx, "ResumeKnowledgeParse: failed to enqueue post process task: %v", err)
+		s.markKnowledgeEnqueueFailed(ctx, existing)
+		return existing, werrors.NewInternalServerError("Failed to submit processing task")
+	}
+	logger.Infof(ctx, "Enqueued resume enrichment task: id=%s queue=%s knowledge_id=%s", info.ID, info.Queue, existing.ID)
+
+	recordKBActivity(ctx, s.audit, tenantID, existing.KnowledgeBaseID, types.AuditActionKnowledgeParseResumed,
+		"knowledge", existing.ID, types.AuditOutcomeAccepted,
+		map[string]any{"title": existing.Title, "type": existing.Type, "stage": "enrichment", "attempt": attempt})
+	return existing, nil
+}
+
+// cleanupEnrichmentArtifacts removes the previous attempt's enrichment output
+// for a knowledge whose chunks are already indexed, so a resumed enrichment run
+// regenerates summary / questions / graph without leaving duplicates or orphaned
+// vectors behind:
+//   - summary chunk rows + their vectors
+//   - generated-question vectors (IDs read from each chunk's metadata)
+//   - the knowledge graph for the knowledge's namespace
+//
+// Best-effort: failures are logged and do not abort the resume — a stale vector
+// or graph row is preferable to blocking the user's re-run. Requires
+// TenantInfoContextKey on ctx (CreateRetrieveEngineForKB's unbound fallback).
+func (s *knowledgeService) cleanupEnrichmentArtifacts(
+	ctx context.Context, knowledge *types.Knowledge, kb *types.KnowledgeBase,
+) {
+	tenantID := ctx.Value(types.TenantIDContextKey).(uint64)
+
+	chunks, err := s.chunkService.ListChunksByKnowledgeID(ctx, knowledge.ID)
+	if err != nil {
+		logger.Warnf(ctx, "[Resume] failed to list chunks for enrichment cleanup: %v", err)
+		return
+	}
+
+	var summaryChunkIDs []string
+	var questionSourceIDs []string
+	for _, c := range chunks {
+		if c.ChunkType == types.ChunkTypeSummary {
+			summaryChunkIDs = append(summaryChunkIDs, c.ID)
+			continue
+		}
+		if meta, metaErr := c.DocumentMetadata(); metaErr == nil && meta != nil {
+			for _, q := range meta.GeneratedQuestions {
+				questionSourceIDs = append(questionSourceIDs, types.GeneratedQuestionSourceID(c.ID, q.ID))
+			}
+		}
+	}
+
+	if len(summaryChunkIDs) > 0 {
+		if err := s.chunkService.DeleteChunks(ctx, summaryChunkIDs); err != nil {
+			logger.Warnf(ctx, "[Resume] failed to delete old summary chunks: %v", err)
+		}
+	}
+
+	sourceIDs := append(summaryChunkIDs, questionSourceIDs...)
+	if len(sourceIDs) > 0 {
+		retrieveEngine, engineErr := retriever.CreateRetrieveEngineForKB(
+			ctx, s.retrieveEngine, s.ownership, tenantID, kb.VectorStoreID)
+		if engineErr != nil {
+			logger.Warnf(ctx, "[Resume] failed to init retrieve engine for enrichment cleanup: %v", engineErr)
+		} else {
+			embeddingModel, modelErr := s.modelService.GetEmbeddingModel(ctx, knowledge.EmbeddingModelID)
+			if modelErr != nil {
+				logger.Warnf(ctx, "[Resume] failed to get embedding model for enrichment cleanup: %v", modelErr)
+			} else if delErr := retrieveEngine.DeleteBySourceIDList(
+				ctx, sourceIDs, embeddingModel.GetDimensions(), knowledge.Type); delErr != nil {
+				logger.Warnf(ctx, "[Resume] failed to delete old enrichment vectors: %v", delErr)
+			}
+		}
+	}
+
+	namespace := types.NameSpace{KnowledgeBase: knowledge.KnowledgeBaseID, Knowledge: knowledge.ID}
+	if err := s.graphEngine.DelGraph(ctx, []types.NameSpace{namespace}); err != nil {
+		logger.Warnf(ctx, "[Resume] failed to delete old graph data: %v", err)
+	}
 }
 
 // resetKnowledgeForReparse makes the top-level knowledge state describe the

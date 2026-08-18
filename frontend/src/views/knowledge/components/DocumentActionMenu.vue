@@ -24,6 +24,7 @@ const emit = defineEmits<{
   (e: 'edit'): void;
   (e: 'view-trace'): void;
   (e: 'reparse'): void;
+  (e: 'resume-parse'): void;
   (e: 'cancel-parse'): void;
   (e: 'move'): void;
   (e: 'move-folder'): void;
@@ -38,6 +39,11 @@ const CANCELABLE_PARSE_STATUSES = new Set(['pending', 'processing', 'finalizing'
 const isParseInFlight = computed(() =>
   CANCELABLE_PARSE_STATUSES.has(String(props.item.parse_status ?? ''))
 );
+
+const isResumable = computed(() => {
+  const status = String(props.item.parse_status ?? '');
+  return status === 'failed' || status === 'cancelled';
+});
 
 const fileName = computed(() => props.item.file_name || props.item.title || props.item.id);
 </script>
@@ -92,6 +98,18 @@ const fileName = computed(() => props.item.file_name || props.item.title || prop
     <div class="doc-action-menu-item danger" @click.stop>
       <t-icon class="icon" name="close-circle" />
       <span>{{ $t('knowledgeBase.cancelParse') }}</span>
+    </div>
+  </t-popconfirm>
+
+  <!-- 恢复构建 (failed / cancelled only: 不清空已写入数据，继续上次未完成的构建) -->
+  <t-popconfirm v-if="isResumable && canMutateKnowledge" theme="warning"
+    :content="$t('knowledgeBase.resumeParseConfirmBody', { title: fileName })"
+    :confirm-btn="{ content: $t('knowledgeBase.resumeParse'), theme: 'primary' }"
+    :cancel-btn="{ content: $t('common.cancel') }" placement="left"
+    @confirm="emit('resume-parse')">
+    <div class="doc-action-menu-item" @click.stop>
+      <t-icon class="icon" name="play-circle" />
+      <span>{{ $t('knowledgeBase.resumeParse') }}</span>
     </div>
   </t-popconfirm>
 

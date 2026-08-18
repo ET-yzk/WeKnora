@@ -135,6 +135,13 @@ type KnowledgeService interface {
 	// is already cancelled. Returns an error when the knowledge is in a
 	// terminal state (completed / failed) or being deleted.
 	CancelKnowledgeParse(ctx context.Context, knowledgeID string) (*types.Knowledge, error)
+	// ResumeKnowledgeParse continues building a knowledge entry that previously
+	// failed or was cancelled by the user, without the destructive cleanup that
+	// ReparseKnowledge performs. If the parse stage never completed, the full
+	// pipeline is re-enqueued (skipping cleanup); if chunks were already
+	// indexed, only the enrichment fan-out (summary / questions / graph / wiki)
+	// is re-run. Only failed / cancelled rows are resumable.
+	ResumeKnowledgeParse(ctx context.Context, knowledgeID string) (*types.Knowledge, error)
 	// BatchCancelKnowledgeParse cancels parsing for every knowledge ID in
 	// ids. Rows in a terminal state (completed / failed / deleting) are
 	// reported in the result's Skipped list instead of failing the batch.

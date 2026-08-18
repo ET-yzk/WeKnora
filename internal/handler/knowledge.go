@@ -2047,6 +2047,59 @@ func (h *KnowledgeHandler) CancelKnowledgeParse(c *gin.Context) {
 	})
 }
 
+// ResumeKnowledgeParse godoc
+// @Summary      恢复构建
+// @Description  对失败或已取消解析的知识条目继续构建：若分块索引阶段未完成则整条续跑（不清理已写数据），若已完成则仅重跑摘要 / 问答 / 知识图谱等优化阶段。
+// @Tags         知识管理
+// @Accept       json
+// @Produce      json
+// @Param        id   path      string                 true  "知识ID"
+// @Success      200  {object}  map[string]interface{} "恢复成功，返回最新知识记录"
+// @Failure      400  {object}  errors.AppError        "状态不可恢复或参数错误"
+// @Failure      403  {object}  errors.AppError        "权限不足"
+// @Failure      404  {object}  errors.AppError        "知识不存在"
+// @Security     Bearer
+// @Security     ApiKeyAuth
+// @Router       /knowledge/{id}/resume-parse [post]
+func (h *KnowledgeHandler) ResumeKnowledgeParse(c *gin.Context) {
+	ctx := c.Request.Context()
+	logger.Info(ctx, "Start resuming knowledge parse")
+
+	id := secutils.SanitizeForLog(c.Param("id"))
+	if id == "" {
+		logger.Error(ctx, "Knowledge ID is empty")
+		c.Error(errors.NewBadRequestError("Knowledge ID cannot be empty"))
+		return
+	}
+
+	// Editor permission — same gate as ReparseKnowledge / DeleteKnowledge.
+	_, effCtx, err := h.resolveKnowledgeAndValidateKBAccess(c, id, types.OrgRoleEditor)
+	if err != nil {
+		c.Error(err)
+		return
+	}
+
+	knowledge, err := h.kgService.ResumeKnowledgeParse(effCtx, id)
+	if err != nil {
+		if appErr, ok := errors.IsAppError(err); ok {
+			c.Error(appErr)
+			return
+		}
+		logger.ErrorWithFields(ctx, err, map[string]interface{}{
+			"knowledge_id": id,
+		})
+		c.Error(errors.NewInternalServerError(err.Error()))
+		return
+	}
+
+	logger.Infof(ctx, "Knowledge parse resumed successfully, knowledge ID: %s", id)
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "Knowledge parse resumed",
+		"data":    knowledge,
+	})
+}
+
 type knowledgeTagBatchRequest struct {
 	Updates map[string][]string `json:"updates" binding:"required,min=1"`
 	KBID    string              `json:"kb_id"` // Optional: scope to this KB (validates editor access and uses effective tenant for shared KB)

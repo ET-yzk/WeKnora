@@ -153,6 +153,7 @@ const (
 	AuditActionKnowledgeBatchDeleted   AuditAction = "knowledge.batch_deleted"
 	AuditActionKnowledgeReparseStarted AuditAction = "knowledge.reparse_started"
 	AuditActionKnowledgeParseCanceled  AuditAction = "knowledge.parse_canceled"
+	AuditActionKnowledgeParseResumed   AuditAction = "knowledge.parse_resumed"
 	AuditActionKnowledgeMoveStarted    AuditAction = "knowledge.move_started"
 	AuditActionKnowledgeMoveCompleted  AuditAction = "knowledge.move_completed"
 	AuditActionKnowledgeMoveFailed     AuditAction = "knowledge.move_failed"
