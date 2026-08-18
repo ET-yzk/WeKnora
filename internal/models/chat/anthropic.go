@@ -153,7 +153,10 @@ func (c *AnthropicChat) Chat(ctx context.Context, messages []Message, opts *Chat
 			return nil, err
 		}
 		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-			return nil, fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, chatResp.Content)
+			return nil, &retryAfterError{
+				err:        fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, chatResp.Content),
+				retryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After")),
+			}
 		}
 		logUsage(ctx, c.modelName, &chatResp.Usage)
 		return chatResp, nil
@@ -164,10 +167,14 @@ func (c *AnthropicChat) Chat(ctx context.Context, messages []Message, opts *Chat
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		if chatResp.Error != nil && chatResp.Error.Message != "" {
-			return nil, fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, chatResp.Error.Message)
+		raErr := &retryAfterError{
+			err:        fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body)),
+			retryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After")),
 		}
-		return nil, fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body))
+		if chatResp.Error != nil && chatResp.Error.Message != "" {
+			raErr.err = fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, chatResp.Error.Message)
+		}
+		return nil, raErr
 	}
 
 	result := c.parseResponse(&chatResp)
@@ -205,7 +212,10 @@ func (c *AnthropicChat) ChatStream(ctx context.Context, messages []Message, opts
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		return nil, fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body))
+		return nil, &retryAfterError{
+			err:        fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body)),
+			retryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After")),
+		}
 	}
 
 	streamChan := make(chan types.StreamResponse)

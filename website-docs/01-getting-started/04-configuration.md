@@ -213,6 +213,8 @@ AWS S3 的 `S3_ACCESS_KEY` / `S3_SECRET_KEY` 可以**同时留空**，此时走 
 | `WEKNORA_LLM_STREAM_RAW_DUMP` / `_DIR` | 空 | LLM 流原始转储（排障用） |
 | `WEKNORA_GRAPH_ENTITY_CONCURRENCY` | 4 | 知识图谱实体提取并发数（代理限流时调低） |
 | `WEKNORA_GRAPH_RELATION_CONCURRENCY` | 4 | 知识图谱关系提取并发数（代理限流时调低） |
+| `WEKNORA_LLM_MAX_RETRIES` | 5 | 后台 LLM 调用最大重试次数（交互式不重试） |
+| `WEKNORA_LLM_RETRY_BASE_BACKOFF_MS` | 2000 | 后台 LLM 调用指数退避基数（毫秒，full jitter） |
 
 ### 认证、租户与安全
 

@@ -239,7 +239,10 @@ func (c *RemoteAPIChat) chatWithRawHTTP(ctx context.Context, endpoint string, cu
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body))
+		return nil, &retryAfterError{
+			err:        fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body)),
+			retryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After")),
+		}
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -372,7 +375,10 @@ func (c *RemoteAPIChat) chatStreamWithRawHTTP(ctx context.Context, endpoint stri
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		return nil, fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body))
+		return nil, &retryAfterError{
+			err:        fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body)),
+			retryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After")),
+		}
 	}
 
 	streamChan := make(chan types.StreamResponse)

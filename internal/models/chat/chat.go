@@ -4,12 +4,36 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Tencent/WeKnora/internal/models/provider"
 	"github.com/Tencent/WeKnora/internal/models/utils/ollama"
 	"github.com/Tencent/WeKnora/internal/types"
 )
+
+// LLM 调用重试参数（仅后台任务生效，交互式请求不重试）。
+//   - WEKNORA_LLM_MAX_RETRIES           最大重试次数（默认 5，发生在首次尝试之后）
+//   - WEKNORA_LLM_RETRY_BASE_BACKOFF_MS 指数退避基数（毫秒，默认 2000 → 2s,4s,8s,...）
+var (
+	defaultLLMMaxRetries  = envLLMRetryInt("WEKNORA_LLM_MAX_RETRIES", 5)
+	defaultLLMBaseBackoff = time.Duration(envLLMRetryInt("WEKNORA_LLM_RETRY_BASE_BACKOFF_MS", 2000)) * time.Millisecond
+)
+
+// envLLMRetryInt 读取整数型环境变量，解析失败或非正值时回退到 fallback。
+func envLLMRetryInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
 
 // Tool represents a function/tool definition
 type Tool struct {
@@ -154,7 +178,11 @@ func NewChat(config *ChatConfig, ollamaService *ollama.OllamaService) (Chat, err
 	c, err = wrapChatLangfuse(c, err)
 	// Outermost: hold the per-model concurrency slot only around the real
 	// provider round-trip, so the wait is excluded from debug/langfuse timing.
-	return wrapChatConcurrency(c, config.MaxConcurrency, err)
+	c, err = wrapChatConcurrency(c, config.MaxConcurrency, err)
+	// Outermost of all: retry transient upstream errors for background tasks.
+	// The backoff sleep lives outside the concurrency slot so a retrying call
+	// does not hold capacity that another task could use.
+	return wrapChatRetry(c, defaultLLMMaxRetries, defaultLLMBaseBackoff, err)
 }
 
 // NewRemoteChat 根据 provider 创建远程聊天实例。

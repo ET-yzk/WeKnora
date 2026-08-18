@@ -80,48 +80,6 @@ func envInt(key string, fallback int) int {
 	return n
 }
 
-// isGraphRetryableError 判断 LLM 调用错误是否可重试（504/429 等瞬态错误）。
-func isGraphRetryableError(err error) bool {
-	if err == nil {
-		return false
-	}
-	errStr := strings.ToLower(err.Error())
-	retryableMarkers := []string{"429", "504", "rate limit", "timeout", "timed out"}
-	for _, marker := range retryableMarkers {
-		if strings.Contains(errStr, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-// withGraphRetry 对 LLM 调用实施指数退避重试，最多重试 graphMaxRetries 次。
-// 仅对 isGraphRetryableError 判定为可重试的错误进行重试。
-func withGraphRetry(ctx context.Context, log interface{ Infof(string, ...any); Warnf(string, ...any) }, fn func() error) error {
-	const (
-		graphMaxRetries  = 3
-		graphBaseBackoff = 2 * time.Second
-	)
-	var err error
-	for attempt := 0; attempt <= graphMaxRetries; attempt++ {
-		err = fn()
-		if err == nil {
-			return nil
-		}
-		if !isGraphRetryableError(err) || attempt == graphMaxRetries {
-			return err
-		}
-		backoff := graphBaseBackoff * time.Duration(1<<attempt) // 2s, 4s, 8s
-		log.Warnf("[GraphRetry] attempt %d/%d failed, retrying in %v: %v", attempt+1, graphMaxRetries, backoff, err)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(backoff):
-		}
-	}
-	return err
-}
-
 // ChunkRelation represents a relationship between two Chunks
 type ChunkRelation struct {
 	// Weight relationship weight, calculated based on PMI and strength
